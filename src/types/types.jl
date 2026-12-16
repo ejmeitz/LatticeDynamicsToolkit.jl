@@ -114,7 +114,7 @@ volume(cs::CrystalStructure) = det(cs.L)
 
 function primitive_volume(cs::CrystalStructure)
     isnothing(cs.sym_data) && error("Symmetry data not available. Set compute_symmetry=true when constructing CrystalStructure.")
-    return det(cs.sym_data.primitive_lattice)
+    return abs(det(parent(cs.sym_data.primitive_lattice)))
 end
 
 function n_atoms_primitive(cs::CrystalStructure)
