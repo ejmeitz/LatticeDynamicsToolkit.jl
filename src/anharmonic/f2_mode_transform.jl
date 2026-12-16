@@ -32,3 +32,51 @@ function _thirdorder_modes!(phi, stage1, stage2, e1, e2, e3)
     mul!(reshape(phi,nb^2,nb), reshape(stage2,nb^2,nb), e1)
     return nothing
 end
+
+# The q2 and q3 phase factors depend only on the corresponding translation.
+# Cache them once per distinct vector instead of calling cis for every triplet
+# in every pair of wavevectors.
+function _triplet_phases(uc, fct, qp)
+    shifts = Dict{SVector{3,Float64},Int}()
+    ids = Tuple{Int,Int}[]
+    masses = Float64[]
+    for a in 1:fct.na, term in get_interactions(fct, a)
+        b, c = term.idxs[2], term.idxs[3]
+        u = get!(shifts, term.lvs[2], length(shifts)+1)
+        v = get!(shifts, term.lvs[3], length(shifts)+1)
+        push!(ids, (u, v))
+        push!(masses, uc.invsqrtm[a]*uc.invsqrtm[b]*uc.invsqrtm[c])
+    end
+    cart = [q_cart_from_frac(uc, q.r) for q in qp.k_full]
+    phases = Matrix{ComplexF64}(undef, length(cart), length(shifts))
+    for (shift, j) in shifts, q in eachindex(cart)
+        phases[q,j] = cis(-dot(cart[q], shift))
+    end
+    return (; phases, ids, masses)
+end
+
+# Store q2 in the contiguous dimension so each Cartesian IFC entry updates
+# a whole batch. Preserve the last-index-fast layout of pretransform_phi3!.
+function _fourier_batch!(out, phase, table, fct, qs, q3s)
+    nb = 3 * fct.na
+    fill!(out, 0)
+    n = 0
+    @inbounds for a in 1:fct.na, term in get_interactions(fct, a)
+        n += 1
+        r2, r3 = table.ids[n]
+        for (u, q) in enumerate(qs)
+            phase[u] = table.masses[n] * table.phases[q,r2] * table.phases[q3s[u],r3]
+        end
+        for i in 1:3, j in 1:3, k in 1:3
+            x = 3(a-1) + i
+            y = 3(term.idxs[2]-1) + j
+            z = 3(term.idxs[3]-1) + k
+            m = ((x-1)*nb + y-1)*nb + z
+            phi = term.ifcs[i,j,k]
+            @simd for u in 1:length(qs)
+                out[u,m] += phi * phase[u]
+            end
+        end
+    end
+    return nothing
+end

@@ -37,10 +37,10 @@ function f2_fixture(rng,na;kwargs...)
     return uc,IFC3(na,20.,blocks),mesh,pd
 end
 
-function f2_evaluate(fn,fixture,T,quantum,nt)
+function f2_evaluate(fn,fixture,T,quantum,nt; kwargs...)
     uc,fc,mesh,pd = fixture
     pi,pa = F2LDT.precompute_planck_data(mesh,pd,T,nt)
-    return fn(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt)
+    return fn(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt,kwargs...)
 end
 
 @testset "F2 transformed modes versus frozen branch sum" begin
@@ -75,4 +75,20 @@ end
         @test isapprox(s,-(fp-fm)/(2h);rtol=2e-6,atol=1e-13)
         @test isapprox(cv,-T*(fp-2*f+fm)/h^2;rtol=2e-5,atol=1e-12)
     end
+end
+
+@testset "F2 uneven batches and reused phases" begin
+    fixture = f2_fixture(MersenneTwister(913), 2)
+    uc, fc, mesh, _ = fixture
+    for i in eachindex(mesh.k_full)
+        mesh.k_full[i] = F2LDT.QPointFull(SVector(i/11, i/17, i/29), i/36, 1)
+    end
+    for quantum in (false, true)
+        ref = f2_evaluate(F2LDT.free_energy_thirdorder_reference, fixture, 95., quantum, 1)
+        for batch in (1, 3, 64)
+            got = f2_evaluate(F2LDT.free_energy_thirdorder, fixture, 95., quantum, 2; q2_batch_size=batch)
+            @test all(isapprox.(got, ref; rtol=2e-11, atol=1e-14))
+        end
+    end
+    @test_throws ArgumentError f2_evaluate(F2LDT.free_energy_thirdorder, fixture, 95., true, 1; q2_batch_size=-1)
 end

@@ -35,10 +35,10 @@ function f1_fixture(rng, na; complex_vectors=true, all_skipped=false)
     return uc,fc,mesh,pd
 end
 
-function f1_evaluate(fn,fixture,T,quantum,nt)
+function f1_evaluate(fn,fixture,T,quantum,nt; kwargs...)
     uc,fc,mesh,pd = fixture
     pi,pa = F1LDT.precompute_planck_data(mesh,pd,T,nt)
-    return fn(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt)
+    return fn(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt,kwargs...)
 end
 
 @testset "F1 covariance versus frozen branch sum" begin
@@ -73,4 +73,21 @@ end
         @test isapprox(s,-(fp-fm)/(2h);rtol=2e-6,atol=1e-13)
         @test isapprox(cv,-T*(fp-2*f+fm)/h^2;rtol=2e-5,atol=1e-12)
     end
+end
+
+@testset "F1 weighted complex phases and uneven q2 batches" begin
+    fixture = f1_fixture(MersenneTwister(712), 2)
+    _,_,mesh,_ = fixture
+    mesh.k_ibz[2] = SVector(.17, .32, .11)
+    for i in eachindex(mesh.k_full)
+        mesh.k_full[i] = F1LDT.QPointFull(SVector(i/11, i/17, i/29), i/36, 1)
+    end
+    for quantum in (true, false)
+        ref = f1_evaluate(F1LDT.free_energy_fourthorder_reference, fixture, 82., quantum, 1)
+        for batch in (1, 3, 32)
+            got = f1_evaluate(F1LDT.free_energy_fourthorder, fixture, 82., quantum, 2; q2_batch_size=batch)
+            @test all(isapprox.(got, ref; rtol=2e-11, atol=1e-14))
+        end
+    end
+    @test_throws ArgumentError f1_evaluate(F1LDT.free_energy_fourthorder, fixture, 82., true, 1; q2_batch_size=0)
 end
