@@ -314,7 +314,7 @@ function set_ewald_parameters!(
     if isempty(Rlist)
         ew.Rvec = zeros(3, 0)
     else
-        ew.Rvec = hcat(Rlist...)
+        ew.Rvec = stack(Rlist)
     end
 
     # Build G vectors
@@ -339,7 +339,7 @@ function set_ewald_parameters!(
     if isempty(Glist)
         ew.Gvec = zeros(3, 0)
     else
-        ew.Gvec = hcat(Glist...)
+        ew.Gvec = stack(Glist)
     end
 
     return ew
