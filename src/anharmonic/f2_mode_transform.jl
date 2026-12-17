@@ -68,9 +68,9 @@ function _fourier_batch!(out, phase, table, fct, qs, q3s)
             phase[u] = table.masses[n] * table.phases[q,r2] * table.phases[q3s[u],r3]
         end
         for i in 1:3, j in 1:3, k in 1:3
-            x = 3(a-1) + i
-            y = 3(term.idxs[2]-1) + j
-            z = 3(term.idxs[3]-1) + k
+            x = 3 * (a - 1) + i
+            y = 3 * (term.idxs[2] - 1) + j
+            z = 3 * (term.idxs[3] - 1) + k
             m = ((x-1)*nb + y-1)*nb + z
             phi = term.ifcs[i,j,k]
             @simd for u in 1:length(qs)

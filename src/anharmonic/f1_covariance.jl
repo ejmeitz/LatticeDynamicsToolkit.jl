@@ -12,12 +12,6 @@ function _fourthorder_covariances(points, planck_data::PlanckData,
                                   n_threads::Integer)
     nb = length(first(points).omega)
     nq = length(points)
-    # PlanckData's fields have an abstract array rank. Expose the existing
-    # q-by-branch matrix layout so these weights and the inner products remain
-    # Float64/ComplexF64 instead of allocating boxed scalar arithmetic.
-    occupations = planck_data.n::Matrix{Float64}
-    first_derivatives = planck_data.dn::Matrix{Float64}
-    second_derivatives = planck_data.ddn::Matrix{Float64}
     c = zeros(ComplexF64, nb, nb, nq)
     dc = zeros(ComplexF64, nb, nb, nq)
     ddc = zeros(ComplexF64, nb, nb, nq)
@@ -29,11 +23,11 @@ function _fourthorder_covariances(points, planck_data::PlanckData,
             omega = point.omega[b]
             omega < lo_freqtol && continue
             if quantum
-                w = (2occupations[q,b] + 1) / omega
-                dw = 2first_derivatives[q,b] / omega
-                ddw = 2second_derivatives[q,b] / omega
+                w = (2 * planck_data.n[q,b] + 1) / omega
+                dw = 2 * planck_data.dn[q,b] / omega
+                ddw = 2 * planck_data.ddn[q,b] / omega
             else
-                dw = 2kB_Hartree / omega^2
+                dw = 2 * kB_Hartree / omega^2
                 w = temperature * dw
                 ddw = 0.0
             end
@@ -72,7 +66,7 @@ function _pair_covariances(pairs, cov, cart, weights, batch, n_threads)
                 phases[u] = weights[q] * cis(dot(cart[q], shift))
             end
             @inbounds for (u,q) in enumerate(qs), j in 1:3, i in 1:3
-                row, col = 3(b-1)+j, 3(a-1)+i
+                row, col = 3 * (b - 1) + j, 3 * (a - 1) + i
                 blocks[i,j,1,t] += phases[u] * cov.value[row,col,q]
                 blocks[i,j,2,t] += phases[u] * cov.first[row,col,q]
                 blocks[i,j,3,t] += phases[u] * cov.second[row,col,q]
@@ -99,7 +93,7 @@ function _contract_quartets(uc, fcf, left, right, left_ids, right_ids)
             y, dy, ddy = right[k,l,1,v], right[k,l,2,v], right[k,l,3,v]
             f += phi * real(x*y)
             df += phi * real(dx*y + x*dy)
-            ddf += phi * real(ddx*y + 2dx*dy + x*ddy)
+            ddf += phi * real(ddx*y + 2 * dx * dy + x*ddy)
         end
     end
     return f, df, ddf

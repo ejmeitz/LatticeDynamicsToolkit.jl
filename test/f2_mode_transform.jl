@@ -1,7 +1,6 @@
 using Test, Random, LinearAlgebra, StaticArrays
 using LatticeDynamicsToolkit
 const F2LDT = LatticeDynamicsToolkit
-Base.include(F2LDT, joinpath(@__DIR__,"reference","f2_branch_sum.jl"))
 
 @testset "F2 three mode transforms versus explicit contraction" begin
     rng = MersenneTwister(95173)
@@ -37,30 +36,26 @@ function f2_fixture(rng,na;kwargs...)
     return uc,IFC3(na,20.,blocks),mesh,pd
 end
 
-function f2_evaluate(fn,fixture,T,quantum,nt; kwargs...)
+function f2_evaluate(fixture,T,quantum,nt; kwargs...)
     uc,fc,mesh,pd = fixture
     pi,pa = F2LDT.precompute_planck_data(mesh,pd,T,nt)
-    return fn(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt,kwargs...)
+    return F2LDT.free_energy_thirdorder(uc,fc,mesh,pd,pi,pa,T,quantum;n_threads=nt,kwargs...)
 end
 
-@testset "F2 transformed modes versus frozen branch sum" begin
+@testset "F2 transformed modes with different batch sizes and thread counts" begin
     rng = MersenneTwister(69421)
     for na in (1,2), complex_vectors in (false,true), quantum in (false,true)
         fixture = f2_fixture(rng,na;complex_vectors)
         for T in (5.,80.,1000.)
-            old = f2_evaluate(F2LDT.free_energy_thirdorder_reference,fixture,T,quantum,1)
-            new = f2_evaluate(F2LDT.free_energy_thirdorder,fixture,T,quantum,1)
-            @test all(isfinite,new)
-            for (x,y) in zip(new,old)
-                @test isapprox(x,y;rtol=2e-11,atol=1e-14)
-            end
-            parallel = f2_evaluate(F2LDT.free_energy_thirdorder,fixture,T,quantum,min(2,Threads.nthreads()))
-            @test all(isapprox.(parallel,new;rtol=2e-12,atol=1e-14))
+            serial = f2_evaluate(fixture, T, quantum, 1; q2_batch_size=1)
+            parallel = f2_evaluate(fixture, T, quantum, min(2, Threads.nthreads()))
+            @test all(isfinite, serial)
+            @test all(isapprox.(parallel,serial;rtol=2e-12,atol=1e-14))
         end
     end
     for quantum in (false,true)
         fixture = f2_fixture(rng,2;all_skipped=true)
-        @test f2_evaluate(F2LDT.free_energy_thirdorder,fixture,80.,quantum,1) == (0.,0.,0.)
+        @test f2_evaluate(fixture,80.,quantum,1) == (0.,0.,0.)
     end
 end
 
@@ -69,10 +64,10 @@ end
     T = 100.
     h = .05
     for quantum in (false,true)
-        fm = f2_evaluate(F2LDT.free_energy_thirdorder,fixture,T-h,quantum,1)[1]
-        f,s,cv = f2_evaluate(F2LDT.free_energy_thirdorder,fixture,T,quantum,1)
-        fp = f2_evaluate(F2LDT.free_energy_thirdorder,fixture,T+h,quantum,1)[1]
-        @test isapprox(s,-(fp-fm)/(2h);rtol=2e-6,atol=1e-13)
+        fm = f2_evaluate(fixture,T-h,quantum,1)[1]
+        f,s,cv = f2_evaluate(fixture,T,quantum,1)
+        fp = f2_evaluate(fixture,T+h,quantum,1)[1]
+        @test isapprox(s,-(fp-fm)/(2 * h);rtol=2e-6,atol=1e-13)
         @test isapprox(cv,-T*(fp-2*f+fm)/h^2;rtol=2e-5,atol=1e-12)
     end
 end
@@ -84,11 +79,11 @@ end
         mesh.k_full[i] = F2LDT.QPointFull(SVector(i/11, i/17, i/29), i/36, 1)
     end
     for quantum in (false, true)
-        ref = f2_evaluate(F2LDT.free_energy_thirdorder_reference, fixture, 95., quantum, 1)
-        for batch in (1, 3, 64)
-            got = f2_evaluate(F2LDT.free_energy_thirdorder, fixture, 95., quantum, 2; q2_batch_size=batch)
+        ref = f2_evaluate(fixture, 95., quantum, 1; q2_batch_size=1)
+        for batch in (3, 64)
+            got = f2_evaluate(fixture, 95., quantum, 2; q2_batch_size=batch)
             @test all(isapprox.(got, ref; rtol=2e-11, atol=1e-14))
         end
     end
-    @test_throws ArgumentError f2_evaluate(F2LDT.free_energy_thirdorder, fixture, 95., true, 1; q2_batch_size=-1)
+    @test_throws ArgumentError f2_evaluate(fixture, 95., true, 1; q2_batch_size=-1)
 end

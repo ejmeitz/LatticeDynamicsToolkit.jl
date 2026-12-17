@@ -7,6 +7,7 @@ using Statistics
 using LatticeDynamicsToolkit
 
 include("test_helpers.jl")
+include("cumulants.jl")
 include("f1_covariance.jl")
 include("f2_mode_transform.jl")
 

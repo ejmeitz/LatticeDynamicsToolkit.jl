@@ -85,9 +85,9 @@ function free_energy_corrections(
 end
 
 struct PlanckData
-    n::Array{Float64}
-    dn::Array{Float64}
-    ddn::Array{Float64}
+    n::Matrix{Float64}
+    dn::Matrix{Float64}
+    ddn::Matrix{Float64}
 end
 
 include("f1_covariance.jl")
@@ -180,10 +180,10 @@ function free_energy_thirdorder(
     ei = _thirdorder_eigenvectors(pd.iq, n_threads)
     ea = _thirdorder_eigenvectors(pd.aq, n_threads)
     # The innermost sum reads consecutive bands at a fixed q3.
-    ni, dni, ddni = p_i.n::Matrix{Float64}, p_i.dn::Matrix{Float64}, p_i.ddn::Matrix{Float64}
-    na = permutedims(p_a.n::Matrix{Float64})
-    dna = permutedims(p_a.dn::Matrix{Float64})
-    ddna = permutedims(p_a.ddn::Matrix{Float64})
+    ni, dni, ddni = p_i.n, p_i.dn, p_i.ddn
+    na = permutedims(p_a.n)
+    dna = permutedims(p_a.dn)
+    ddna = permutedims(p_a.ddn)
 
     # Main loop over irreducible and full q-points
     p = Progress(n_irr, "Second Order Correction")
@@ -320,7 +320,7 @@ function free_energy_fourthorder(
     right = _pair_covariances(right_pairs, ca, [q_cart_from_frac(uc, q.r) for q in qp.k_full],
                               [q.weight for q in qp.k_full], batch, n_threads)
     f, df, ddf = _contract_quartets(uc, fcf, left, right, left_ids, right_ids)
-    scale = 1 / (32length(uc))
+    scale = 1 / (32 * length(uc))
     return scale*f, -scale*df, -scale*temperature*ddf
 end
 
