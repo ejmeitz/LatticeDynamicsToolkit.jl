@@ -10,6 +10,7 @@ include("test_helpers.jl")
 include("cumulants.jl")
 include("f1_covariance.jl")
 include("f2_mode_transform.jl")
+include("batched_polynomial.jl")
 
 # include("core.jl")
 # include("energy_dataset.jl")
