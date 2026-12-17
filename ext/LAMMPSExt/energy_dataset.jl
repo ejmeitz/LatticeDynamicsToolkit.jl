@@ -1,7 +1,27 @@
 include("batched_polynomial.jl")
 
-# make_calc is a function that takes in `sc` and
-# returns a LAMMPSCalculator for that structure
+function _v0_batch_size(n_configs, n_threads, requested)
+    if isnothing(requested)
+        # Only prepare the polynomials when enough draws share the setup cost.
+        n_configs < max(128, 32 * n_threads) && return 1
+        requested = 128
+    end
+    requested > 0 || throw(ArgumentError("v0_batch_size must be positive"))
+    return min(requested, cld(n_configs, n_threads))
+end
+
+"""
+    make_energy_dataset(settings, uc, sc, make_calc; ifc2, ifc3=nothing,
+                        ifc4=nothing, v0_batch_size=nothing, n_threads=Threads.nthreads(), verbose=true)
+
+Evaluate harmonic samples with a LAMMPS calculator created by `make_calc(sc)`.
+`v0_batch_size` limits the number of configurations each worker processes
+together for V3 and V4. The default uses up to 128 and switches to direct
+contractions for small runs. Use `1` to force direct contractions or a larger
+positive integer to request batching. Each worker's displacement buffer uses
+approximately `24 * length(sc) * batch_size` bytes. The sample count and the
+number of LAMMPS evaluations are unchanged.
+"""
 function LatticeDynamicsToolkit.make_energy_dataset(
         cc_settings::ConfigSettings,
         uc::CrystalStructure,
@@ -10,10 +30,12 @@ function LatticeDynamicsToolkit.make_energy_dataset(
         ifc2::Union{IFC2, AmorphousIFC2}, # required, but pass as kwarg
         ifc3::Union{Nothing, IFC3} = nothing,
         ifc4::Union{Nothing, IFC4} = nothing,
+        v0_batch_size::Union{Nothing,Integer} = nothing,
         n_threads::Integer = Threads.nthreads(),
         verbose::Bool = true
     )
 
+    batch_size = _v0_batch_size(cc_settings.n_configs, n_threads, v0_batch_size)
     valid_ifcs = Iterators.filter(!isnothing, (ifc2, ifc3, ifc4))
 
     if isa(ifc2, AmorphousIFC2) && (ifc3 !== nothing || ifc4 !== nothing)
@@ -36,6 +58,7 @@ function LatticeDynamicsToolkit.make_energy_dataset(
             sc, make_calc;
             valid_ifcs_remapped_kwargs...,
             fcp = fcp,
+            batch_size = batch_size,
             n_threads = n_threads,
             verbose = verbose
         )
@@ -91,6 +114,7 @@ function _make_energy_dataset(
     ifc3::Union{Nothing, IFC3} = nothing,
     ifc4::Union{Nothing, IFC4} = nothing,
     fcp::Union{Nothing,DensePolarIFCs} = nothing,
+    batch_size::Integer,
     n_threads::Integer = Threads.nthreads(),
     D::Int = 3,
     verbose::Bool = true     
@@ -119,15 +143,13 @@ function _make_energy_dataset(
     sigma_sq = mean_amplitude_matrix .^ 2
     coeffs, dcoeffs = _v2_tilde_coefficients(cc_settings, freqs_view, sigma_sq, atom_masses)
 
-    # Amortize preprocessing over at least 32 draws per worker. Prepare the
-    # coefficients serially so task creation doesn't change the seeded draws.
-    batched = cc_settings.n_configs >= max(128, 32 * n_threads) &&
-              (ifc3 !== nothing || ifc4 !== nothing)
+    # Prepare coefficients serially so task creation doesn't change seeded draws.
+    batched = batch_size > 1 && (ifc3 !== nothing || ifc4 !== nothing)
     cubic = batched ? _polynomial(ifc3, Val(3)) : nothing
     quartic = batched ? _polynomial(ifc4, Val(4)) : nothing
     fc3 = batched ? nothing : ifc3
     fc4 = batched ? nothing : ifc4
-    batch_size = batched ? 128 : 1
+    width = batched ? batch_size : 1
 
     # Storage arrays
     tep_energies = zeros(SVector{4, Float64}, cc_settings.n_configs)
@@ -155,12 +177,12 @@ function _make_energy_dataset(
         cs = reinterpret(SVector{D,Float64}, coord_storage)
         randn_storage = zeros(D * N_atoms - D)
         f_zero_buf = zeros(D, N_atoms)
-        u = Matrix{Float64}(undef, batch_size, length(coord_storage))
-        x = zeros(batch_size)
-        y = zeros(batch_size)
+        u = Matrix{Float64}(undef, width, length(coord_storage))
+        x = zeros(width)
+        y = zeros(width)
         calc = calculators[worker]
 
-        for rows in Iterators.partition(chunks[worker], batch_size)
+        for rows in Iterators.partition(chunks[worker], width)
             for (r, n) in enumerate(rows)
                 randn!(randn_storage)
                 tmp .= phi_A .* randn_storage

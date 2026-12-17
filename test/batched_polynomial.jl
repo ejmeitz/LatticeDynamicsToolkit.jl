@@ -1,3 +1,31 @@
+@testset "V0 batch size" begin
+    ext = Base.get_extension(LatticeDynamicsToolkit, :LAMMPSExt)
+    @test ext._v0_batch_size(100_000, 40, nothing) == 128
+    @test ext._v0_batch_size(1_000, 40, nothing) == 1
+    @test ext._v0_batch_size(1_000, 40, 128) == 25
+    @test ext._v0_batch_size(100_000, 40, 64) == 64
+    @test_throws ArgumentError ext._v0_batch_size(100_000, 40, 0)
+    @test_throws ArgumentError ext._v0_batch_size(100_000, 40, -1)
+
+    path = joinpath(DATA_DIR, "SW")
+    ucfile = joinpath(path, "infile.ucposcar")
+    uc = CrystalStructure(ucfile)
+    sc = CrystalStructure(joinpath(path, "infile.ssposcar"))
+    ifc2, ifc3, ifc4 = load_ifcs(path, ucfile, 1300, 3)
+    potential = joinpath(path, "Si.sw")
+    make_calc = cell -> LAMMPSCalculator(cell, ["pair_style sw", "pair_coeff * * \"$potential\" Si"])
+    function sample_with_width(width)
+        Random.seed!(1842)
+        make_energy_dataset(QuantumConfigSettings(17, 1300.0), uc, sc, make_calc;
+            ifc2, ifc3, ifc4, v0_batch_size=width, n_threads=1, verbose=false)
+    end
+    direct = sample_with_width(1)
+    batched = sample_with_width(7)
+    for (x, y) in zip(direct, batched)
+        @test x ≈ y rtol=1e-12
+    end
+end
+
 @testset "Batched V3 and V4 versus direct contractions" begin
     ldt = LatticeDynamicsToolkit
     ext = Base.get_extension(ldt, :LAMMPSExt)
