@@ -1,5 +1,27 @@
-# make_calc is a function that takes in `sc` and
-# returns a LAMMPSCalculator for that structure
+include("batched_polynomial.jl")
+
+function _v0_batch_size(n_configs, n_threads, requested)
+    if isnothing(requested)
+        # Only prepare the polynomials when enough draws share the setup cost.
+        n_configs < max(128, 32 * n_threads) && return 1
+        requested = 64
+    end
+    requested > 0 || throw(ArgumentError("v0_batch_size must be positive"))
+    return min(requested, cld(n_configs, n_threads))
+end
+
+"""
+    make_energy_dataset(settings, uc, sc, make_calc; ifc2, ifc3=nothing,
+                        ifc4=nothing, v0_batch_size=nothing, n_threads=Threads.nthreads(), verbose=true)
+
+Evaluate harmonic samples with a LAMMPS calculator created by `make_calc(sc)`.
+`v0_batch_size` limits the number of configurations each worker processes
+together for V3 and V4. The default uses up to 64 and switches to direct
+contractions for small runs. Use `1` to force direct contractions or a larger
+positive integer to request batching. Each worker's displacement buffer uses
+approximately `24 * length(sc) * batch_size` bytes. The sample count and the
+number of LAMMPS evaluations are unchanged.
+"""
 function LatticeDynamicsToolkit.make_energy_dataset(
         cc_settings::ConfigSettings,
         uc::CrystalStructure,
@@ -8,10 +30,12 @@ function LatticeDynamicsToolkit.make_energy_dataset(
         ifc2::Union{IFC2, AmorphousIFC2}, # required, but pass as kwarg
         ifc3::Union{Nothing, IFC3} = nothing,
         ifc4::Union{Nothing, IFC4} = nothing,
+        v0_batch_size::Union{Nothing,Integer} = nothing,
         n_threads::Integer = Threads.nthreads(),
         verbose::Bool = true
     )
 
+    batch_size = _v0_batch_size(cc_settings.n_configs, n_threads, v0_batch_size)
     valid_ifcs = Iterators.filter(!isnothing, (ifc2, ifc3, ifc4))
 
     if isa(ifc2, AmorphousIFC2) && (ifc3 !== nothing || ifc4 !== nothing)
@@ -34,6 +58,7 @@ function LatticeDynamicsToolkit.make_energy_dataset(
             sc, make_calc;
             valid_ifcs_remapped_kwargs...,
             fcp = fcp,
+            batch_size = batch_size,
             n_threads = n_threads,
             verbose = verbose
         )
@@ -89,6 +114,7 @@ function _make_energy_dataset(
     ifc3::Union{Nothing, IFC3} = nothing,
     ifc4::Union{Nothing, IFC4} = nothing,
     fcp::Union{Nothing,DensePolarIFCs} = nothing,
+    batch_size::Integer,
     n_threads::Integer = Threads.nthreads(),
     D::Int = 3,
     verbose::Bool = true     
@@ -117,16 +143,13 @@ function _make_energy_dataset(
     sigma_sq = mean_amplitude_matrix .^ 2
     coeffs, dcoeffs = _v2_tilde_coefficients(cc_settings, freqs_view, sigma_sq, atom_masses)
 
-    # f(config, z) returns (energies, v2_tilde, dv2_tilde_dT) - closure captures coeffs
-    # energies returns (e2, e3, e4, ep); TEP uses (e2+ep, e3, e4)
-    verbose && @info "Preparing LAMMPS-backed energy evaluations" has_polar_term=(fcp !== nothing) n_configs=cc_settings.n_configs
-    f = (config, z) -> begin
-        e2, e3, e4, ep = energies(config, ifc2; fc3=ifc3, fc4=ifc4, fcp=fcp, n_threads=1)
-        tep = SVector{4,Float64}(e2, e3, e4, ep)
-        v2t = sum(coeffs[i] * z[i]^2 for i in eachindex(z))
-        dv2t = sum(dcoeffs[i] * z[i]^2 for i in eachindex(z))
-        return (tep, v2t, dv2t)
-    end
+    # Prepare coefficients serially so task creation doesn't change seeded draws.
+    batched = batch_size > 1 && (ifc3 !== nothing || ifc4 !== nothing)
+    cubic = batched ? _polynomial(ifc3, Val(3)) : nothing
+    quartic = batched ? _polynomial(ifc4, Val(4)) : nothing
+    fc3 = batched ? nothing : ifc3
+    fc4 = batched ? nothing : ifc4
+    width = batched ? batch_size : 1
 
     # Storage arrays
     tep_energies = zeros(SVector{4, Float64}, cc_settings.n_configs)
@@ -137,46 +160,52 @@ function _make_energy_dataset(
     # LAMMPSCalculator only supports metal units
     x_cart_eq_ang = copy(sc.x_cart) .* bohr_to_A
 
-    # Make LAMMPSCalculator for each thread
-    chnl = Channel{LAMMPSCalculator}(n_threads)
-    foreach(1:n_threads) do _
-        put!(chnl, make_calc(sc))
-    end
+    # Each worker keeps its own LAMMPS instance for all of its batches.
+    chunks = OhMyThreads.index_chunks(eachindex(V); n=n_threads)
+    calculators = [make_calc(sc) for _ in chunks]
 
     verbose && @info "Building Energy Dataset"
     p = Progress(cc_settings.n_configs; desc="Calculating Energies", dt = 0.25, color = :magenta, enabled = verbose)
-    @tasks for n in 1:cc_settings.n_configs
+    @tasks for worker in eachindex(calculators)
         @set begin
             ntasks = n_threads
             scheduler = :static
         end
-        @local begin
-            tmp = zeros(size(phi_A))
-            coord_storage = zeros(D*N_atoms)
-            randn_storage = zeros(D*N_atoms - D)
-            f_zero_buf = zeros(D, N_atoms)
+        tmp = similar(phi_A)
+        coord_storage = zeros(D * N_atoms)
+        coord_row = reshape(coord_storage, 1, :)
+        cs = reinterpret(SVector{D,Float64}, coord_storage)
+        randn_storage = zeros(D * N_atoms - D)
+        f_zero_buf = zeros(D, N_atoms)
+        u = Matrix{Float64}(undef, width, length(coord_storage))
+        x = zeros(width)
+        y = zeros(width)
+        calc = calculators[worker]
+
+        for rows in Iterators.partition(chunks[worker], width)
+            for (r, n) in enumerate(rows)
+                randn!(randn_storage)
+                tmp .= phi_A .* randn_storage
+                sum!(coord_row, tmp)
+                # Save displacements in Bohr before converting to LAMMPS positions.
+                batched && (u[r, :] .= coord_storage)
+                tep_energies[n] = SVector(energies(cs, ifc2; fc3, fc4, fcp, n_threads=1))
+                V2_tilde[n] = sum(coeffs[i] * randn_storage[i]^2 for i in eachindex(randn_storage))
+                dV2_tilde_dT[n] = sum(dcoeffs[i] * randn_storage[i]^2 for i in eachindex(randn_storage))
+
+                cs .*= bohr_to_A
+                cs .+= x_cart_eq_ang
+                V[n] = single_point_potential_energy(f_zero_buf, cs, calc)
+            end
+            if batched
+                _evaluate!(x, y, u, length(rows), cubic, quartic)
+                for (r, n) in enumerate(rows)
+                    e2, _, _, ep = tep_energies[n]
+                    tep_energies[n] = SVector(e2, x[r], y[r], ep)
+                end
+            end
+            next!(p; step=length(rows))
         end
-
-        calc = take!(chnl)
-
-        randn!(randn_storage)
-        copy!(tmp, phi_A)
-
-        tmp .*= randn_storage
-
-        # Evaluate user function with config AND z values
-        coord_storage .= vec(sum(tmp, dims=1))
-        cs = reinterpret(SVector{D, Float64}, coord_storage)
-        tep_energies[n], V2_tilde[n], dV2_tilde_dT[n] = f(cs, randn_storage)
-
-        # Calculate energy with provided calculator
-        # all LAMMPSCalculators use metal units
-        cs .*= bohr_to_A
-        cs .+= x_cart_eq_ang
-        V[n] = single_point_potential_energy(f_zero_buf, cs, calc)
-
-        put!(chnl, calc)
-        next!(p)
     end
     verbose && finish!(p)
 
