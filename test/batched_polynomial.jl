@@ -1,9 +1,9 @@
 @testset "V0 batch size" begin
     ext = Base.get_extension(LatticeDynamicsToolkit, :LAMMPSExt)
-    @test ext._v0_batch_size(100_000, 40, nothing) == 128
+    @test ext._v0_batch_size(100_000, 40, nothing) == 64
     @test ext._v0_batch_size(1_000, 40, nothing) == 1
     @test ext._v0_batch_size(1_000, 40, 128) == 25
-    @test ext._v0_batch_size(100_000, 40, 64) == 64
+    @test ext._v0_batch_size(100_000, 40, 128) == 128
     @test_throws ArgumentError ext._v0_batch_size(100_000, 40, 0)
     @test_throws ArgumentError ext._v0_batch_size(100_000, 40, -1)
 

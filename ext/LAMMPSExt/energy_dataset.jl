@@ -4,7 +4,7 @@ function _v0_batch_size(n_configs, n_threads, requested)
     if isnothing(requested)
         # Only prepare the polynomials when enough draws share the setup cost.
         n_configs < max(128, 32 * n_threads) && return 1
-        requested = 128
+        requested = 64
     end
     requested > 0 || throw(ArgumentError("v0_batch_size must be positive"))
     return min(requested, cld(n_configs, n_threads))
@@ -16,7 +16,7 @@ end
 
 Evaluate harmonic samples with a LAMMPS calculator created by `make_calc(sc)`.
 `v0_batch_size` limits the number of configurations each worker processes
-together for V3 and V4. The default uses up to 128 and switches to direct
+together for V3 and V4. The default uses up to 64 and switches to direct
 contractions for small runs. Use `1` to force direct contractions or a larger
 positive integer to request batching. Each worker's displacement buffer uses
 approximately `24 * length(sc) * batch_size` bytes. The sample count and the
