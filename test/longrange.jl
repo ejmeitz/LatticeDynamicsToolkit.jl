@@ -158,17 +158,15 @@ end
     LatticeDynamicsToolkit.set_ewald_parameters!(ew3, uc, ifc2_uc.polar.eps; strategy=3, lambda_forced=ifc2_uc.polar.lambda)
 
     q = SVector{3,Float64}(0.5, 0.25, 0.0)
-    D1 = LatticeDynamicsToolkit.longrange_dynamical_matrix(ew1, uc, q, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps; reconly=true)
-    D2 = LatticeDynamicsToolkit.longrange_dynamical_matrix(ew2, uc, q, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps; reconly=true)
-    D3 = LatticeDynamicsToolkit.longrange_dynamical_matrix(ew3, uc, q, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps; reconly=true)
-
-    # Ewald splitting parameter changes decomposition cost, but physical D(q) should be consistent.
-    @test D1 ≈ D3 atol=1e-7 rtol=1e-6
-    @test D2 ≈ D3 atol=1e-7 rtol=1e-6
-
-    Φlr1 = LatticeDynamicsToolkit.supercell_longrange_forceconstant(ew1, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps, sc, uc)
-    Φlr2 = LatticeDynamicsToolkit.supercell_longrange_forceconstant(ew2, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps, sc, uc)
-    Φlr3 = LatticeDynamicsToolkit.supercell_longrange_forceconstant(ew3, ifc2_uc.polar.born_Z, ifc2_uc.polar.eps, sc, uc)
+    # Only the full Ewald sum is independent of the splitting parameter.
+    polar = ifc2_uc.polar
+    function full_matrix(ew, k)
+        LatticeDynamicsToolkit.longrange_dynamical_matrix(
+            ew, uc, k, polar.born_Z, polar.eps; reconly=false)
+    end
+    D3 = full_matrix(ew3, q)
+    @test full_matrix(ew1, q) ≈ D3 atol=1e-7 rtol=1e-6
+    @test full_matrix(ew2, q) ≈ D3 atol=1e-7 rtol=1e-6
 
     Random.seed!(42)
     u = [SVector{3,Float64}(1e-3 * randn(), 1e-3 * randn(), 1e-3 * randn()) for _ in 1:length(sc)]
@@ -182,15 +180,20 @@ end
         return 0.5 * acc
     end
 
-    ep1 = ep_from_forceconstants(u, Φlr1)
-    ep2 = ep_from_forceconstants(u, Φlr2)
-    ep3 = ep_from_forceconstants(u, Φlr3)
+    # This TDEP supercell routine returns only the reciprocal contribution.
+    # Check its energy at each splitting, then compare full Gamma energies.
+    ep_full = map((ew1, ew2, ew3)) do ew
+        Φlr = LatticeDynamicsToolkit.supercell_longrange_forceconstant(ew, ifc2_sc, sc, uc)
+        dense = DensePolarIFCs(Φlr, length(sc))
+        _, _, _, ep_dense = energies(u, ifc2_sc; fcp=dense, n_threads=1)
+        @test ep_dense ≈ ep_from_forceconstants(u, Φlr) atol=1e-10 rtol=1e-8
 
-    dense = DensePolarIFCs(Φlr3, length(sc))
-    _, _, _, ep_dense = energies(u, ifc2_sc; fcp=dense, n_threads=1)
-
-    # Validate supercell LRFC -> polar energy path used in epot.
-    @test ep_dense ≈ ep3 atol=1e-10 rtol=1e-8
-    @test ep1 ≈ ep3 atol=1e-8 rtol=1e-4
-    @test ep2 ≈ ep3 atol=1e-8 rtol=1e-4
+        Φ = real.(full_matrix(ew, zero(q)))
+        for a in 1:length(sc)
+            Φ[:, :, a, a] .-= sum(Φ[:, :, a, :]; dims=3)[:, :, 1]
+        end
+        ep_from_forceconstants(u, Φ)
+    end
+    @test ep_full[1] ≈ ep_full[3] atol=1e-8 rtol=1e-4
+    @test ep_full[2] ≈ ep_full[3] atol=1e-8 rtol=1e-4
 end

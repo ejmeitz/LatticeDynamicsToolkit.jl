@@ -1,5 +1,18 @@
 export free_energy_corrections
 
+function _q2_batch(requested::Integer, nq)
+    if requested isa Bool || requested < 1
+        throw(ArgumentError("q2_batch_size must be a positive integer"))
+    end
+    return Int(min(requested, nq))
+end
+
+"""
+    free_energy_corrections(T, uc, ifc2, ifc3, ifc4; mesh, quantum, n_threads, q2_batch_size=64)
+
+Compute both analytic corrections. `q2_batch_size` limits the number of full-grid
+points processed together. F2 may reduce it further to bound per-task storage.
+"""
 function free_energy_corrections(
         T::Float64,
         uc::CrystalStructure,
@@ -8,9 +21,11 @@ function free_energy_corrections(
         ifc4::IFC4;
         mesh = [25, 25, 25],
         quantum::Bool = false,
-        n_threads::Integer = Threads.nthreads()
+        n_threads::Integer = Threads.nthreads(),
+        q2_batch_size::Integer = 64
     )
 
+    _q2_batch(q2_batch_size, prod(mesh))
     ifc_nas = [ifc2.na, ifc3.na, ifc4.na]
     if !all(length(uc) .== ifc_nas)
         error(ArgumentError("Not all IFCs are built from the unitcell you passed which has $(length(uc)) atoms."))
@@ -33,7 +48,8 @@ function free_energy_corrections(
                     p_all,
                     T,
                     quantum;
-                    n_threads = n_threads
+                    n_threads = n_threads,
+                    q2_batch_size = q2_batch_size
                 )
 
     # # Second order correction is <V3*V3>
@@ -46,7 +62,8 @@ function free_energy_corrections(
                     p_all,
                     T,
                     quantum;
-                    n_threads = n_threads
+                    n_threads = n_threads,
+                    q2_batch_size = q2_batch_size
                 )
 
 
@@ -68,10 +85,13 @@ function free_energy_corrections(
 end
 
 struct PlanckData
-    n::Array{Float64}
-    dn::Array{Float64}
-    ddn::Array{Float64}
+    n::Matrix{Float64}
+    dn::Matrix{Float64}
+    ddn::Matrix{Float64}
 end
+
+include("f1_covariance.jl")
+include("f2_mode_transform.jl")
 
 function precompute_planck_data(qp::FFTMesh, pd::PhononDispersions, T, n_threads)
 
@@ -136,26 +156,34 @@ function free_energy_thirdorder(
     p_a::PlanckData,
     temperature::Float64,
     quantum::Bool;
-    n_threads::Integer = Threads.nthreads()
+    n_threads::Integer = Threads.nthreads(),
+    q2_batch_size::Integer = 64
 )
     
     n_mode = pd.n_mode
-    nb = n_mode
-    nb2 = nb * nb
     n_irr = n_irr_point(qp)
     n_full = n_full_q_point(qp)
     dims = Tuple(qp.mesh)
        
+    # Bound the batch of Fourier tensors to 8 MiB per task (or one tensor).
+    batch = min(_q2_batch(q2_batch_size, n_full), max(1, (8 * 1024^2) ÷ (16 * n_mode^3)))
+    transforms = _triplet_phases(uc, fct, qp)
+
     # Compute broadening parameter for each mode
-    sigsq = zeros(Float64, n_irr, n_mode)
+    sigsq = zeros(Float64, n_mode, n_irr)
     for q1 in 1:n_irr
         for b1 in 1:n_mode
-            sigsq[q1, b1] = @views _adaptive_sigma(qp.radius, pd.iq[q1].vel[:, b1], pd.default_smearing[b1], 1.0)^2
+            sigsq[b1, q1] = @views _adaptive_sigma(qp.radius, pd.iq[q1].vel[:, b1], pd.default_smearing[b1], 1.0)^2
         end
     end
     
-    # Ω = (2pi)^3 / volume(uc)
-    one_im = ComplexF64(1.0, 0.0)
+    ei = _thirdorder_eigenvectors(pd.iq, n_threads)
+    ea = _thirdorder_eigenvectors(pd.aq, n_threads)
+    # The innermost sum reads consecutive bands at a fixed q3.
+    ni, dni, ddni = p_i.n, p_i.dn, p_i.ddn
+    na = permutedims(p_a.n)
+    dna = permutedims(p_a.dn)
+    ddna = permutedims(p_a.ddn)
 
     # Main loop over irreducible and full q-points
     p = Progress(n_irr, "Second Order Correction")
@@ -166,142 +194,77 @@ function free_energy_thirdorder(
 
         @local begin
             ptf = zeros(ComplexF64, n_mode^3)
-            evp1 = zeros(ComplexF64, n_mode^2)
-            evp2 = zeros(ComplexF64, n_mode^3)
-            egv1 = zeros(ComplexF64, n_mode)
-            egv2 = zeros(ComplexF64, n_mode)
-            egv3 = zeros(ComplexF64, n_mode)
-            q2_full_cart = @MVector zeros(Float64, 3)
-            q3_full_cart = @MVector zeros(Float64, 3)
+            stage1 = zeros(ComplexF64, n_mode, n_mode, n_mode)
+            stage2 = zeros(ComplexF64, n_mode, n_mode, n_mode)
+            fourier = Matrix{ComplexF64}(undef, batch, n_mode^3)
+            phase = Vector{ComplexF64}(undef, batch)
+            q3s = Vector{Int}(undef, batch)
         end
 
-        res = [0.0, 0.0, 0.0] # f3, s3, cv3
-
-        for q2 in 1:n_full
-            q2_full_cart .= q_cart_from_frac(uc, qp.k_full[q2].r)
-
-            # Find q3 such that q1 + q2 + q3 = 0
-            q3 = fft_third_grid_index(qp.full_index_ibz[q1], q2, dims)
-            
-            # Convert q-vector to cartesian
-            q3_full_cart .= q_cart_from_frac(uc, qp.k_full[q3].r)
-
-            # Prefactor including integration weights
-            prefactor = qp.weights_ibz[q1] * qp.k_full[q2].weight / length(uc)
-            
-            # Pre-transform the matrix element
-            pretransform_phi3!(
-                ptf,
-                fct, 
-                q2_full_cart,
-                q3_full_cart,
-                uc
-            )
-            
-            for b1 in 1:n_mode
-                # Get first phonon
-                ω1 = pd.iq[q1].omega[b1]
-                ω1 < lo_freqtol && continue
-
-                n1 = p_i.n[q1, b1]
-                dn1 = p_i.dn[q1, b1]
-                ddn1 = p_i.ddn[q1, b1]
-                egv1 .= view(pd.iq[q1].egv, :, b1) ./ sqrt(ω1)
-                
-                for b2 in 1:n_mode
-                    # Get second phonon
-                    ω2 = pd.aq[q2].omega[b2]
-                    ω2 < lo_freqtol && continue
-
-                    n2 = p_a.n[q2, b2]
-                    dn2 = p_a.dn[q2, b2]
-                    ddn2 = p_a.ddn[q2, b2]
-                    egv2 .= view(pd.aq[q2].egv, :, b2) ./ sqrt(ω2)
-                    
-                    # Outer product: evp1 = egv2 * egv1^T
-                    # zgeru(n_mode, n_mode, 1.0, egv2, 1, egv1, 1, evp1, n_mode)
-                    fill!(evp1, 0.0)
-                    evp1_mat = reshape(evp1, n_mode, n_mode)
-                    BLAS.geru!(one_im, egv2, egv1, evp1_mat)
-                    
-                    for b3 in 1:n_mode
-                        # Get third phonon
-                        ω3 = pd.aq[q3].omega[b3]
-                        ω3 < lo_freqtol && continue
-
-                        n3 = p_a.n[q3, b3]
-                        dn3 = p_a.dn[q3, b3]
-                        ddn3 = p_a.ddn[q3, b3]
-                        egv3 .= view(pd.aq[q3].egv, :, b3) ./ sqrt(ω3)
-                        
-                        # Project on third phonon: evp2 = egv3 * evp1^T
-                        # zgeru(n_mode, n_mode^2, 1.0, egv3, 1, evp1, 1, evp2, n_mode)
-                        fill!(evp2, 0.0)
-                        evp2_mat = reshape(evp2, n_mode, n_mode^2)
-                        BLAS.geru!(one_im, egv3, evp1, evp2_mat)
-                        evp2 .= conj.(evp2)
-                        
-                        # This is just dot product in a weird order to match
-                        # the indexing scheme used in the pre-transform
-                        evp2_3d = reshape(evp2, nb, nb, nb)  # (i3, i2, i1)
-                        c0 = 0.0 + 0.0im
-                        @inbounds for i1 in 1:nb, i2 in 1:nb, i3 in 1:nb
-                            m = (i1 - 1) * nb2 + (i2 - 1) * nb + i3  # ptf index (i1, i2, i3)
-                            c0 += evp2_3d[i3, i2, i1] * ptf[m]
+        couplings = reshape(ptf, n_mode, n_mode, n_mode)
+        f = s = cv = 0.0
+        for qs in Iterators.partition(1:n_full, batch)
+            for (u, q2) in enumerate(qs)
+                q3s[u] = fft_third_grid_index(qp.full_index_ibz[q1], q2, dims)
+            end
+            _fourier_batch!(fourier, phase, transforms, fct, qs, q3s)
+            for (u, q2) in enumerate(qs)
+                q3 = q3s[u]
+                @inbounds for m in eachindex(ptf)
+                    ptf[m] = fourier[u,m]
+                end
+                @views _thirdorder_modes!(ptf, stage1, stage2, ei[:,:,q1], ea[:,:,q2], ea[:,:,q3])
+                prefactor = qp.weights_ibz[q1] * qp.k_full[q2].weight / length(uc)
+                i2 = qp.k_full[q2].irreducible_index
+                i3 = qp.k_full[q3].irreducible_index
+                @inbounds for b1 in 1:n_mode, b2 in 1:n_mode
+                    w1 = pd.iq[q1].omega[b1]
+                    w2 = pd.aq[q2].omega[b2]
+                    (w1 < lo_freqtol || w2 < lo_freqtol) && continue
+                    if quantum
+                        n1, n2 = ni[q1,b1], na[b2,q2]
+                        d1, d2 = dni[q1,b1], dna[b2,q2]
+                        dd1, dd2 = ddni[q1,b1], ddna[b2,q2]
+                        # Bose numerators A*(1+n3)+B and A*n3-B.
+                        A, dA, ddA = 1 + n1 + n2, d1 + d2, dd1 + dd2
+                        B = n1*n2
+                        dB = d1*n2 + n1*d2
+                        ddB = dd1*n2 + 2 * d1*d2 + n1*dd2
+                        width12 = sigsq[b1,q1] + sigsq[b2,i2]
+                        @simd for b3 in 1:n_mode
+                            w3 = pd.aq[q3].omega[b3]
+                            if w3 >= lo_freqtol
+                                n3, d3, dd3 = na[b3,q3], dna[b3,q3], ddna[b3,q3]
+                                # Real part of 1/(x + i*sigma), shared across F, S and Cv.
+                                width2 = width12 + sigsq[b3,i3]
+                                plus, minus = w1 + w2 + w3, w1 + w2 - w3
+                                r = plus / (plus^2 + width2)
+                                t = 3 * minus / (minus^2 + width2)
+                                value = A*n3
+                                deriv = dA*n3 + A*d3
+                                second = ddA*n3 + 2 * dA*d3 + A*dd3
+                                coeff = abs2(couplings[b3,b2,b1]) * (prefactor / 48)
+                                f -= coeff * ((A + value + B)*r + (value - B)*t)
+                                s += coeff * ((dA + deriv + dB)*r + (deriv - dB)*t)
+                                cv += coeff * ((ddA + second + ddB)*r + (second - ddB)*t) * temperature
+                            end
                         end
-                        psisq = abs2(c0) * prefactor
-
-                        if quantum
-                            # Get smearing parameter
-                            sig1 = sigsq[q1, b1]
-                            sig2 = sigsq[qp.k_full[q2].irreducible_index, b2]
-                            sig3 = sigsq[qp.k_full[q3].irreducible_index, b3]
-                            sigma = sqrt(sig1 + sig2 + sig3)
-                            
-                            # Free energy formulas
-                            f1 = (n1 + 1.0) * (n2 + n3 + 1.0) + n2 * n3
-                            f2 = n3 * (n1 + n2 + 1.0) - n1*n2
-                            
-                            # Entropy formulas
-                            df1 = dn1 * (n2 + n3 + 1.0) + (n1 + 1.0) * (dn2 + dn3) + dn2 * n3 + n2 * dn3
-                            df2 = dn3 * (n1 + n2 + 1.0) + (dn1 * (n3 - n2)) + (dn2 * (n3 - n1))
-                            
-                            # Heat capacity formulas
-                            ddf1 = ddn1 * (n2 + n3 + 1.0) + 2.0 * dn1 * (dn2 + dn3) + 
-                                   (n1 + 1.0) * (ddn2 + ddn3) + ddn2 * n3 + n2 * ddn3 + 2.0 * dn2 * dn3
-                            ddf2 = (ddn3 * (n1 + n2 + 1.0)) + (dn3 * (dn1 + dn2)) +
-                                   (ddn1 * (n3 - n2)) + (dn1 * (dn3 - dn2)) + 
-                                   (ddn2 * (n3 - n1)) + (dn2 * (dn3 - dn1))
-                            
-                            # Compute principal values with smearing
-                            f1 = f1 * real(1.0 / (ω1 + ω2 + ω3 + im * sigma))
-                            df1 = df1 * real(1.0 / (ω1 + ω2 + ω3 + im * sigma))
-                            ddf1 = ddf1 * real(1.0 / (ω1 + ω2 + ω3 + im * sigma))
-                            f2 = 3.0 * f2 * real(1.0 / (ω1 + ω2 - ω3 + im * sigma))
-                            df2 = 3.0 * df2 * real(1.0 / (ω1 + ω2 - ω3 + im * sigma))
-                            ddf2 = 3.0 * ddf2 * real(1.0 / (ω1 + ω2 - ω3 + im * sigma))
-                            
-                            # Combine
-                            f0 = (f1 + f2) / 48.0
-                            df0 = (df1 + df2) / 48.0
-                            ddf0 = (ddf1 + ddf2) * temperature / 48.0
-                        else
-                            # Classical case
-                            f0 = (kB_Hartree * temperature)^2 / (ω1 * ω2 * ω3) / 12.0
-                            df0 = kB_Hartree^2 * temperature / (ω1 * ω2 * ω3) / 6.0
-                            ddf0 = kB_Hartree^2 * temperature / (ω1 * ω2 * ω3) / 6.0
+                    else
+                        @simd for b3 in 1:n_mode
+                            w3 = pd.aq[q3].omega[b3]
+                            if w3 >= lo_freqtol
+                                coeff = abs2(couplings[b3,b2,b1]) * prefactor * kB_Hartree^2 / (12*w1*w2*w3)
+                                f -= coeff * temperature^2
+                                s += 2 * coeff * temperature
+                                cv += 2 * coeff * temperature
+                            end
                         end
-                        
-                        # Accumulate
-                        res[1] -= f0 * psisq
-                        res[2] += df0 * psisq
-                        res[3] += ddf0 * psisq
                     end
                 end
             end
         end
         next!(p)
-        res # the thing reduced
+        [f, s, cv]
     end
     finish!(p)
 
@@ -337,134 +300,28 @@ function free_energy_fourthorder(
     p_a::PlanckData,
     temperature::Float64,
     quantum::Bool;
-    n_threads::Integer = Threads.nthreads()
+    n_threads::Integer = Threads.nthreads(),
+    q2_batch_size::Integer = 64
 )
-    
-    n_mode = pd.n_mode
-    nb = n_mode
-    nb2 = n_mode^2
-    nb3 = n_mode^3
-    n_irr = n_irr_point(qp)
-    n_full = n_full_q_point(qp)   
-
-    # Ω = (2pi)^3 / volume(uc)
-    one_im = ComplexF64(1.0, 0.0)
-    
-    # Main loop
-    p = Progress(n_irr, desc = "First Order Correction")
-    (f4, s4, cv4) = @tasks for q1 in 1:n_irr
-        @set ntasks = n_threads
-        @set reducer = .+
-
-        @local begin
-            ptf = zeros(ComplexF64, n_mode^4)
-            evp1 = zeros(ComplexF64, n_mode^2)
-            evp2 = zeros(ComplexF64, n_mode^2)
-            evp3 = zeros(ComplexF64, n_mode^4)
-            egv1 = zeros(ComplexF64, n_mode)
-            egv2 = zeros(ComplexF64, n_mode)
-            q1_ibz_cart = @MVector zeros(Float64, 3)
-            q2_full_cart = @MVector zeros(Float64, 3)
-        end
-
-        evp1_mat = reshape(evp1, n_mode, n_mode)
-        evp2_mat = reshape(evp2, n_mode, n_mode)
-        evp3_mat = reshape(evp3, n_mode^2, n_mode^2)
-
-        f4_ = 0.0; s4_ = 0.0; cv4_ = 0.0
-
-        q1_ibz_cart .= q_cart_from_frac(uc, qp.k_ibz[q1])
-
-        for q2 in 1:n_full
-
-            q2_full_cart .= q_cart_from_frac(uc, qp.k_full[q2].r)
-
-            # Prefactor
-            prefactor = qp.weights_ibz[q1] * qp.k_full[q2].weight / length(uc)
-            
-            pretransform_phi4!(
-                ptf,
-                fcf, 
-                q1_ibz_cart,
-                q2_full_cart,
-                uc
-            )
-        
-            for b1 in 1:n_mode
-                ω1 = pd.iq[q1].omega[b1]
-                ω1 < lo_freqtol && continue
-                
-                egv1 .= view(pd.iq[q1].egv, :, b1) ./ sqrt(ω1)
-
-                # Outer products matching BLAS calls
-                # zgerc(n_mode, n_mode, 1.0, egv1, 1, egv1, 1, evp1, n_mode)
-                # evp1 = egv1 * conj(egv1)^T
-                fill!(evp1, 0.0)
-                BLAS.ger!(one_im, egv1, egv1, evp1_mat)
-                
-                for b2 in 1:n_mode
-                    ω2 = pd.aq[q2].omega[b2]
-                    ω2 < lo_freqtol && continue
-                    
-                    egv2 .= view(pd.aq[q2].egv, :, b2) ./ sqrt(ω2)
-                    
-                    # zgerc(n_mode, n_mode, 1.0, egv2, 1, egv2, 1, evp2, n_mode)
-                    # evp2 = egv2 * conj(egv2)^T
-                    fill!(evp2, 0.0)
-                    BLAS.ger!(one_im, egv2, egv2, evp2_mat)
-                    
-                    # zgeru(n_mode^2, n_mode^2, 1.0, evp2, 1, evp1, 1, evp3, n_mode^2)
-                    fill!(evp3, 0.0)
-                    BLAS.geru!(one_im, evp2, evp1, evp3_mat)
-                    evp3 .= conj.(evp3)
-
-                    # This is just dot product in a weird order to match
-                    # the indexing scheme used in the pre-transform
-                    evp3_4d = reshape(evp3, n_mode, n_mode, n_mode, n_mode)  # no allocation
-                    psisq = 0.0
-                    @inbounds for j1 in 1:nb, i1 in 1:nb, j2 in 1:nb, i2 in 1:nb
-                        # ptf expects indices in order (j1, i1, j2, i2)
-                        m = (j1 - 1) * nb3 + (i1 - 1) * nb2 + (j2 - 1) * nb + i2
-                        psisq += real(evp3_4d[i2, j2, i1, j1] * ptf[m])
-                    end
-                                        
-                    if quantum
-                        n1 = p_i.n[q1, b1]
-                        dn1 = p_i.dn[q1, b1]
-                        ddn1 = p_i.ddn[q1, b1]
-                        n2 = p_a.n[q2, b2]
-                        dn2 = p_a.dn[q2, b2]
-                        ddn2 = p_a.ddn[q2, b2]
-
-                        # Free energy
-                        f0 = (2.0 * n1 + 1.0) * (2.0 * n2 + 1.0) / 32.0
-                        # Entropy
-                        df0 = 2.0 * dn1 * (2.0 * n2 + 1.0) + (2.0 * n1 + 1.0) * 2.0 * dn2
-                        df0 = df0 / 32.0
-                        # Heat capacity
-                        ddf0 = 2.0 * ddn1 * (2.0 * n2 + 1.0) + 2.0 * ddn2 * (2.0 * n1 + 1.0) + 8.0 * dn1 * dn2
-                        ddf0 = ddf0 * temperature / 32.0
-                    else
-                        # Classical case
-                        f0 = (kB_Hartree * temperature)^2 / (ω1 * ω2) / 8.0
-                        df0 = kB_Hartree^2 * temperature / (ω1 * ω2) / 4.0
-                        ddf0 = kB_Hartree^2 * temperature / (ω1 * ω2) / 4.0
-                    end
-
-                    # Accumulate
-                    f4_ += f0 * psisq * prefactor
-                    s4_ -= df0 * psisq * prefactor
-                    cv4_ -= ddf0 * psisq * prefactor
-                end
-            end
-        end
-        next!(p)
-        (f4_, s4_, cv4_) # the thing to be reduced 
+    batch = _q2_batch(q2_batch_size, n_full_q_point(qp))
+    left_ids = Dict{_F1Pair,Int}()
+    right_ids = Dict{_F1Pair,Int}()
+    for a in 1:fcf.na, term in get_interactions(fcf, a)
+        ab, cd = _quartet_pairs(a, term)
+        get!(left_ids, ab, length(left_ids)+1)
+        get!(right_ids, cd, length(right_ids)+1)
     end
-    finish!(p)  
-
-
-    return f4, s4, cv4
+    left_pairs = _indexed_pairs(left_ids)
+    right_pairs = _indexed_pairs(right_ids)
+    ci = _fourthorder_covariances(pd.iq, p_i, temperature, quantum, n_threads)
+    ca = _fourthorder_covariances(pd.aq, p_a, temperature, quantum, n_threads)
+    left = _pair_covariances(left_pairs, ci, q_cart_from_frac.(Ref(uc), qp.k_ibz),
+                             qp.weights_ibz, min(batch, length(qp)), n_threads)
+    right = _pair_covariances(right_pairs, ca, [q_cart_from_frac(uc, q.r) for q in qp.k_full],
+                              [q.weight for q in qp.k_full], batch, n_threads)
+    f, df, ddf = _contract_quartets(uc, fcf, left, right, left_ids, right_ids)
+    scale = 1 / (32 * length(uc))
+    return scale*f, -scale*df, -scale*temperature*ddf
 end
 
 """
